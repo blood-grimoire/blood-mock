@@ -1,0 +1,37 @@
+name: blood-mock
+version: 0.1.0
+status: cast
+purpose: Serve canned HTTP responses from a fixture file on a loopback port, deterministically, as the test server for the Communion writing.
+stance: open-local
+capabilities:
+  - pkg/http (declared by the package — Clock, Fs, Net, Process, Random, Scheduler)
+  - std.sys.Fs
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: pkg/http's wide capability set (Clock, Fs, Net, Process, Random, Scheduler), reported as declared, not hidden
+  enforced: the listener binds 127.0.0.1 only — pkg/http's listen() binds loopback by construction and this spell never calls listen_on; the spell's narrower behavior (one fixture file read, one startup line) is a discipline of its code, claimed as nothing more
+prohibited:
+  - non-loopback bind
+  - proxying or fetching
+  - signing
+  - transaction_submission
+deterministic: true
+inputs:
+  argv: the fixture file path, then an optional port (default 8797)
+  fixture_file: JSON — routes of path, status, headers, body
+outputs:
+  stdout: one startup line, "MOCK listening on 127.0.0.1:<port> fixtures=<n>"
+  http: the fixture response for a listed path; a deterministic 404 body for an unlisted path
+  exit_code: 2 on a usage, fixture, or port error; the server otherwise runs until killed
+limits:
+  connections: 64
+  input_bytes: the fixture file is held in memory
+verification:
+  unit_tests: { required: true, result: "pass, 4 of 4 (fixture parsing, validation, route lookup, port parsing)" }
+  negative_tests: { required: true, result: "pass, an unlisted path earns the deterministic 404; invalid fixtures fail startup in the validation tests" }
+  property_tests: { required: true, result: "pass, determinism shown by the live cross-check — predicted responses equal served responses byte for byte" }
+  independent_implementation: { required: true, result: "pass, mock.py predicts every response from the fixture file alone and agrees with the live server on the startup line and all four fetched paths" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-11 evidence practice]
+  gates_passed: none — the COM battery stands 0/12

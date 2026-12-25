@@ -1,0 +1,207 @@
+namespace blood_mock
+
+// Blood Mock — a deterministic HTTP test server written in Blood, of the
+// blood-grimoire house. The fourth spell of the Communion writing, and the
+// test server every later Communion spell tests against: the same fixture
+// file always earns the same responses, byte for byte.
+//
+// The honest shape, stated plainly: the whole spell is Blood. The server is
+// the first-party pkg/http package's own server side — the http.Handler
+// trait and http.serve_handler — not a companion runner and not a shell
+// trick. This spell supplies the fixture table and the handler; pkg/http
+// supplies the wire. pkg/http's capability ask is wide (Clock, Fs, Net,
+// Process, Random, Scheduler, for its TLS and runtime machinery), and the
+// stance below says so in the open.
+//
+// Usage: blood_mock <fixture-file> [port]   (default port 8797)
+// The listener binds 127.0.0.1 only — pkg/http's listen() binds the
+// loopback address by default, and this spell never asks for another.
+//
+// Fixture format (JSON):
+//   { "routes": [
+//       { "path": "/hello", "status": 200,
+//         "headers": [{"name": "Content-Type", "value": "text/plain"}],
+//         "body": "Hello from Blood Mock.\n" } ] }
+// Routes match the request path exactly (the query is not part of the
+// match). The first matching route wins. A path with no fixture earns a
+// deterministic 404: "blood-mock: no fixture for <path>". Fixtures are
+// method-agnostic in v1: any method earns the fixture response. A fixture
+// may set its own Content-Length; otherwise the spell computes it from
+// the body. Startup prints one line:
+//   "MOCK listening on 127.0.0.1:<port> fixtures=<n>"
+// A malformed fixture file, a route whose path does not start with '/',
+// or a status outside 100..=599 ends startup: "MOCK_ERROR ...", exit 2.
+
+@derive(std.Json)
+struct HeaderKV {
+    name: str,
+    value: str,
+}
+
+@derive(std.Json)
+struct Fixture {
+    path: str,
+    status: u64,
+    headers: Vec<HeaderKV>,
+    body: str,
+}
+
+@derive(std.Json)
+struct FixtureFile {
+    routes: Vec<Fixture>,
+}
+
+pub fn parse_fixtures(text: str) -> FixtureFile fails { std.json.Bad } {
+    std.json.decode<FixtureFile>(text)?
+}
+
+pub fn fixtures_valid(file: FixtureFile) -> bool {
+    let i: u64 = 0
+    while i < file.routes.len() {
+        let f = file.routes[i]
+        if !f.path.starts_with("/") { return false }
+        if f.status < 100 || f.status > 599 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// The index of the first route serving path, or routes.len() when none.
+pub fn find_route(routes: Vec<Fixture>, path: str) -> u64 {
+    let i: u64 = 0
+    while i < routes.len() {
+        if routes[i].path == path { return i }
+        i = i + 1
+    }
+    routes.len()
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+struct MockHandler {
+    routes: Vec<Fixture>,
+}
+
+impl http.Handler for MockHandler {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let path = http.path(rx, req.head)
+        let idx = find_route(h.routes, path)
+        if idx < h.routes.len() {
+            let f = h.routes[idx]
+            let r: http.ResponseWriter = http.begin_response(mut tx, f.status.to_u16(), date)
+            let has_len = false
+            let i: u64 = 0
+            while i < f.headers.len() {
+                let _ = http.push_header(mut tx, r, f.headers[i].name, f.headers[i].value)
+                if lower(f.headers[i].name) == "content-length" { has_len = true }
+                i = i + 1
+            }
+            if !has_len {
+                let _ = http.push_header(mut tx, r, "Content-Length", "${f.body.len()}")
+            }
+            if close {
+                let _ = http.push_header(mut tx, r, "Connection", "close")
+            }
+            http.finish_headers(mut tx, move r)
+            tx.push_str(f.body)
+        } else {
+            let body = std.bytes.of_str("blood-mock: no fixture for $path\n")
+            http.write_bytes_response(mut tx, 404, "text/plain", body.view_of(), date, close)
+        }
+    }
+}
+
+priv fn parse_port(s: str) -> u64 {
+    // 0 means "not a usable port": empty, non-digit, or above 65535.
+    if s.len() == 0 { return 0 }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        if v <= 65535 { v = v * 10 + (b - 48).to_u64() }
+        i = i + 1
+    }
+    if v == 0 || v > 65535 { 0 } else { v }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: blood_mock <fixture-file> [port]")
+            2
+        } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.eprintln("MOCK_ERROR file=${args[0]}")
+            2
+        } else {
+            let port = if args.len() > 1 { parse_port(args[1]) } else { 8797 }
+            if port == 0 {
+                std.sys.Stdio.eprintln("MOCK_ERROR port=${args[1]}")
+                2
+            } else {
+                let text = std.sys.Fs.read_text(args[0])?
+                let file = parse_fixtures(text)?
+                if !fixtures_valid(file) {
+                    std.sys.Stdio.eprintln("MOCK_ERROR fixtures")
+                    2
+                } else {
+                    let listener = http.listen(port.to_u16())?
+                    defer std.sys.Net.close_quiet(move listener)
+                    let actual = std.sys.Net.local_port(listener)?
+                    std.sys.Stdio.write_out("MOCK listening on 127.0.0.1:$actual fixtures=${file.routes.len()}\n")?
+                    let handler = MockHandler { routes: file.routes }
+                    http.serve_handler(listener, mut handler, http.Config {}, 64)?
+                    0
+                }
+            }
+        }
+    }
+}
+
+test "fixtures parse and validate" {
+    let text = "{\"routes\": [{\"path\": \"/hello\", \"status\": 200, \"headers\": [{\"name\": \"Content-Type\", \"value\": \"text/plain\"}], \"body\": \"hi\\n\"}, {\"path\": \"/teapot\", \"status\": 418, \"headers\": [], \"body\": \"short\\n\"}]}"
+    let file = parse_fixtures(text)?
+    assert file.routes.len() == 2
+    assert file.routes[0].path == "/hello"
+    assert file.routes[0].headers.len() == 1
+    assert file.routes[1].status == 418
+    assert fixtures_valid(file)
+}
+
+test "invalid fixtures are refused" {
+    let no_slash = parse_fixtures("{\"routes\": [{\"path\": \"hello\", \"status\": 200, \"headers\": [], \"body\": \"\"}]}")?
+    assert !fixtures_valid(no_slash)
+    let bad_status = parse_fixtures("{\"routes\": [{\"path\": \"/x\", \"status\": 99, \"headers\": [], \"body\": \"\"}]}")?
+    assert !fixtures_valid(bad_status)
+}
+
+test "route lookup is exact and first match wins" {
+    let file = parse_fixtures("{\"routes\": [{\"path\": \"/a\", \"status\": 200, \"headers\": [], \"body\": \"1\"}, {\"path\": \"/a\", \"status\": 201, \"headers\": [], \"body\": \"2\"}, {\"path\": \"/b\", \"status\": 200, \"headers\": [], \"body\": \"3\"}]}")?
+    assert find_route(file.routes, "/a") == 0
+    assert find_route(file.routes, "/b") == 2
+    assert find_route(file.routes, "/missing") == 3
+    assert find_route(file.routes, "/a/") == 3
+}
+
+test "port parsing" {
+    assert parse_port("8797") == 8797
+    assert parse_port("0") == 0
+    assert parse_port("65535") == 65535
+    assert parse_port("65536") == 0
+    assert parse_port("8o") == 0
+    assert parse_port("") == 0
+}
